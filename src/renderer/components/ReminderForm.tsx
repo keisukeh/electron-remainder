@@ -197,8 +197,9 @@ export default function ReminderForm({ open, onOpenChange, reminder, initialTitl
               id="title"
               placeholder="例: 薬を飲む"
               maxLength={500}
-              rows={5}
-              className="resize-none"
+              rows={10}
+              style={{ minHeight: '5lh', maxHeight: '10lh' }}
+              className="resize-y"
               value={values.title}
               onChange={(e) => set({ title: e.target.value })}
             />
