@@ -34,8 +34,8 @@ const config: ForgeConfig = {
   publishers: [
     new PublisherGithub({
       repository: {
-        owner: 'shiftplus-corp-homan-keisuke',
-        name: 'electron-reminder',
+        owner: 'keisukeh',
+        name: 'electron-remainder',
       },
       prerelease: false,
       draft: true, // 下書きとして作成 → GitHub上で確認後に手動公開
