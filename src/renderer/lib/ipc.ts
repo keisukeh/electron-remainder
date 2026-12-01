@@ -1,18 +1,11 @@
 import type { Reminder } from '../types/reminder';
 import type { AppSettings } from '../types/reminder';
-
-export interface DigestSettingsPayload {
-  todayEnabled: boolean;
-  todayTime: string;
-  weeklyEnabled: boolean;
-  weeklyTime: string;
-  weeklyDay: number;
-}
+import type { DigestSettings, NotificationSettings, ReminderOccurrence } from '../../shared/scheduling';
 
 // window.electronAPI の型定義 (preloadで提供)
 export interface ElectronAPI {
-  syncReminders(reminders: Reminder[]): Promise<void>;
-  onReminderFired(callback: (id: string) => void): () => void;
+  syncReminders(reminders: Reminder[], settings?: NotificationSettings): Promise<void>;
+  onReminderFired(callback: (occurrences: ReminderOccurrence[]) => void): () => void;
   onFocusReminder(callback: (id: string) => void): () => void;
   onDeepLinkCreateReminder(callback: (title: string) => void): () => void;
   getAutoLaunch(): Promise<boolean>;
@@ -21,7 +14,7 @@ export interface ElectronAPI {
   onThemeChanged(callback: (theme: 'light' | 'dark') => void): () => void;
   setWebhookUrl(url: string): Promise<void>;
   setDisableNativeNotification(disabled: boolean): Promise<void>;
-  setDigestSettings(payload: DigestSettingsPayload): Promise<void>;
+  setDigestSettings(payload: DigestSettings): Promise<void>;
   windowMinimize(): void;
   windowMaximize(): void;
   windowClose(): void;
@@ -34,8 +27,8 @@ export function getElectronAPI(): ElectronAPI | null {
   return (window as typeof window & { electronAPI?: ElectronAPI }).electronAPI ?? null;
 }
 
-export async function syncRemindersToMain(reminders: Reminder[]): Promise<void> {
-  await getElectronAPI()?.syncReminders(reminders);
+export async function syncRemindersToMain(reminders: Reminder[], settings?: NotificationSettings): Promise<void> {
+  await getElectronAPI()?.syncReminders(reminders, settings);
 }
 
 export async function getAutoLaunch(): Promise<boolean> {
@@ -58,6 +51,6 @@ export async function setDisableNativeNotification(disabled: boolean): Promise<v
   await getElectronAPI()?.setDisableNativeNotification(disabled);
 }
 
-export async function setDigestSettings(payload: DigestSettingsPayload): Promise<void> {
+export async function setDigestSettings(payload: DigestSettings): Promise<void> {
   await getElectronAPI()?.setDigestSettings(payload);
 }

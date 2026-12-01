@@ -4,12 +4,13 @@ import { MakerZIP } from '@electron-forge/maker-zip';
 import { AutoUnpackNativesPlugin } from '@electron-forge/plugin-auto-unpack-natives';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { PublisherGithub } from '@electron-forge/publisher-github';
+import { EXECUTABLE_NAME, SQUIRREL_PACKAGE_ID } from './src/shared/constants';
 
 const config: ForgeConfig = {
   packagerConfig: {
     asar: true,
     icon: 'resources/icon',
-    executableName: 'electron-reminder',
+    executableName: EXECUTABLE_NAME,
     extraResource: [
       'resources/icon.ico',
       'resources/icon.png',
@@ -17,14 +18,14 @@ const config: ForgeConfig = {
     appCopyright: `Copyright © ${new Date().getFullYear()}`,
     win32metadata: {
       FileDescription: 'ちぃかわりまいんだぁ',
-      OriginalFilename: 'electron-reminder.exe',
+      OriginalFilename: `${EXECUTABLE_NAME}.exe`,
       ProductName: 'ちぃかわりまいんだぁ',
     },
   },
   rebuildConfig: {},
   makers: [
     new MakerSquirrel({
-      name: 'electron_reminder',
+      name: SQUIRREL_PACKAGE_ID,
       authors: 'ちぃかわりまいんだぁ',
       setupIcon: 'resources/icon.ico',
       setupExe: 'ChiikawaReminderSetup.exe',

@@ -245,10 +245,10 @@ function IntegrationPanel() {
       <Separator />
 
       <SettingRow
-        label="Webhook送信時はWindows通知を出さない"
+        label="Webhook送信に成功した場合はWindows通知を出さない"
         description={
           settings.webhookUrl
-            ? 'Webhook URLが設定されている場合のみ有効です'
+            ? 'Webhookを送信できなかった場合はWindows通知を表示します'
             : 'Webhook URLを設定すると選択できます'
         }
       >

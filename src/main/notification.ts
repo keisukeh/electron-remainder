@@ -1,12 +1,34 @@
 import { Notification, BrowserWindow } from 'electron';
 import path from 'path';
 import fs from 'fs';
-import https from 'https';
-import http from 'http';
-import { URL } from 'url';
 import type { Reminder } from '../renderer/types/reminder';
+import type { DeliverySettings } from '../shared/scheduling';
+import type { DigestType } from './scheduler';
+
+const WEBHOOK_TIMEOUT_MS = 10_000;
 
 export class NotificationManager {
+  notify(reminder: Pick<Reminder, 'id' | 'title'>, settings: DeliverySettings, onClick: (id: string) => void): Promise<void> {
+    return this.deliver(settings, reminder.title, () => this.show(reminder, onClick));
+  }
+
+  async notifyDigest(type: DigestType, items: Reminder[], settings: DeliverySettings): Promise<void> {
+    if (items.length === 0) return;
+    const message = this.formatDigest(type, items, 10, 50).join('\n');
+    await this.deliver(settings, message, () => this.showDigest(type, items));
+  }
+
+  private async deliver(settings: DeliverySettings, message: string, showNative: () => void): Promise<void> {
+    const webhookUrl = settings.webhookUrl.trim();
+    if (!webhookUrl) {
+      showNative();
+      return;
+    }
+    if (!settings.disableNativeNotificationOnWebhook) showNative();
+    const sent = await this.sendWebhook(webhookUrl, message);
+    if (settings.disableNativeNotificationOnWebhook && !sent) showNative();
+  }
+
   private resolveIcon(): string | undefined {
     const iconPath = path.join(
       process.resourcesPath ?? path.join(__dirname, '../../resources'),
@@ -15,7 +37,7 @@ export class NotificationManager {
     return fs.existsSync(iconPath) ? iconPath : undefined;
   }
 
-  show(
+  private show(
     reminder: { id: string; title: string },
     onClickCallback: (id: string) => void
   ): void {
@@ -40,30 +62,13 @@ export class NotificationManager {
     notification.show();
   }
 
-  /** ダイジェスト通知 */
-  showDigest(type: 'today' | 'week', items: Reminder[]): void {
+  private showDigest(type: DigestType, items: Reminder[]): void {
     if (!Notification.isSupported()) {
       this._flashTaskbar();
       return;
     }
 
-    const count = items.length;
-    if (count === 0) return;
-
-    const title = type === 'today'
-      ? `📅 今日の予定 (${count}件)`
-      : `📆 今週の予定 (${count}件)`;
-
-    // 最大3件まで箇条書き表示 (OS通知の文字数制限に配慮)
-    const bodyLines = items.slice(0, 3).map((r) => {
-      const time = r.nextFireTime
-        ? new Date(r.nextFireTime).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
-        : '';
-      const shortTitle = r.title.split('\n')[0].slice(0, 30);
-      return time ? `${time} ${shortTitle}` : shortTitle;
-    });
-    if (count > 3) bodyLines.push(`...他 ${count - 3} 件`);
-
+    const [title, ...bodyLines] = this.formatDigest(type, items, 3, 30);
     const icon = this.resolveIcon();
     const notification = new Notification({
       title,
@@ -77,65 +82,44 @@ export class NotificationManager {
     notification.show();
   }
 
-  /** ダイジェスト通知を Webhook へ POST する */
-  sendWebhookDigest(webhookUrl: string, type: 'today' | 'week', items: Reminder[]): void {
-    if (!webhookUrl || items.length === 0) return;
-
+  private formatDigest(type: DigestType, items: Reminder[], limit: number, titleLength: number): string[] {
     const count = items.length;
     const header = type === 'today'
       ? `📅 今日の予定 (${count}件)`
       : `📆 今週の予定 (${count}件)`;
 
-    const lines = items.slice(0, 10).map((r) => {
+    const lines = items.slice(0, limit).map((r) => {
       const time = r.nextFireTime
         ? new Date(r.nextFireTime).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
         : '';
-      const shortTitle = r.title.split('\n')[0].slice(0, 50);
+      const shortTitle = r.title.split('\n')[0].slice(0, titleLength);
       return time ? `${time} ${shortTitle}` : shortTitle;
     });
-    if (count > 10) lines.push(`...他 ${count - 10} 件`);
-
-    this.sendWebhook(webhookUrl, [header, ...lines].join('\n'));
+    if (count > limit) lines.push(`...他 ${count - limit} 件`);
+    return [header, ...lines];
   }
 
-  /** リマインダー発火時に Webhook へ POST する */
-  sendWebhook(webhookUrl: string, title: string): void {
-    if (!webhookUrl) return;
-
-    let parsedUrl: URL;
+  private async sendWebhook(webhookUrl: string, message: string): Promise<boolean> {
     try {
-      parsedUrl = new URL(webhookUrl);
+      const url = new URL(webhookUrl);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        console.error('[Webhook] HTTP または HTTPS の URL が必要です。');
+        return false;
+      }
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, app_name: 'ちぃかわりまいんだぁ' }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      });
+      void response.body?.cancel().catch(() => {});
+      if (!response.ok) console.error(`[Webhook] 送信に失敗しました (HTTP ${response.status})。`);
+      return response.ok;
     } catch {
-      console.error('[Webhook] 無効なURLです:', webhookUrl);
-      return;
+      console.error('[Webhook] URL または通信エラーにより送信できませんでした。');
+      return false;
     }
-
-    const payload = JSON.stringify({
-      message: title,
-      app_name: 'ちぃかわりまいんだぁ',
-    });
-
-    const options = {
-      hostname: parsedUrl.hostname,
-      port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
-      path: parsedUrl.pathname + parsedUrl.search,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(payload),
-      },
-    };
-
-    const transport = parsedUrl.protocol === 'https:' ? https : http;
-    const req = transport.request(options, (res) => {
-      console.info(`[Webhook] レスポンス: ${res.statusCode}`);
-      res.resume();
-    });
-    req.on('error', (err) => {
-      console.error('[Webhook] 送信に失敗しました:', err.message);
-    });
-    req.write(payload);
-    req.end();
   }
 
   private _flashTaskbar(): void {
@@ -146,5 +130,3 @@ export class NotificationManager {
     }
   }
 }
-
-export const notificationManager = new NotificationManager();

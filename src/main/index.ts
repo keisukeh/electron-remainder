@@ -2,14 +2,14 @@ import { app, BrowserWindow, ipcMain, nativeTheme, Menu, powerMonitor } from 'el
 import path from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { updateElectronApp } from 'update-electron-app';
-import { IPC_CHANNELS } from '../shared/constants';
+import { IPC_CHANNELS, WINDOWS_APP_USER_MODEL_ID } from '../shared/constants';
+import type { DeliverySettings, DigestSettings, NotificationSettings } from '../shared/scheduling';
 import { autoLaunch } from './auto-launch';
 import { TrayManager } from './tray';
 import { Scheduler } from './scheduler';
-import type { DigestSettings } from './scheduler';
+import { DigestHistory } from './digest-history';
 import { NotificationManager } from './notification';
 import type { Reminder } from '../renderer/types/reminder';
-import type { DigestSettingsPayload } from '../renderer/lib/ipc';
 
 declare const MAIN_WINDOW_VITE_DEV_SERVER_URL: string;
 declare const MAIN_WINDOW_VITE_NAME: string;
@@ -58,7 +58,7 @@ if (process.platform === 'linux') {
 }
 
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.chiikawa-reminder.app');
+  app.setAppUserModelId(app.isPackaged ? WINDOWS_APP_USER_MODEL_ID : process.execPath);
 }
 
 // カスタムURLスキームの登録: chiikawa-reminder://...
@@ -84,10 +84,9 @@ if (!gotTheLock) {
 
 let mainWindow: BrowserWindow | null = null;
 let trayManager: TrayManager | null = null;
-const scheduler = new Scheduler();
+let scheduler: Scheduler;
 const notificationManager = new NotificationManager();
-let webhookUrl = '';
-let disableNativeNotificationOnWebhook = false;
+let deliverySettings: DeliverySettings = { webhookUrl: '', disableNativeNotificationOnWebhook: false };
 let isQuitting = false;
 
 // 初回起動時のディープリンク（Renderer ロード前に届いた場合に一時保持）
@@ -221,7 +220,12 @@ function quit(): void {
 function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.SYNC_REMINDERS,
-    (_event, reminders: Reminder[]) => {
+    (_event, reminders: Reminder[], settings?: NotificationSettings) => {
+      if (settings) {
+        const { digest, ...delivery } = settings;
+        deliverySettings = delivery;
+        scheduler.updateDigestSettings(digest);
+      }
       scheduler.updateReminders(reminders);
     }
   );
@@ -241,21 +245,14 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.SET_WEBHOOK_URL, (_event, url: string) => {
-    webhookUrl = url;
+    deliverySettings = { ...deliverySettings, webhookUrl: url };
   });
 
   ipcMain.handle(IPC_CHANNELS.SET_DISABLE_NATIVE_NOTIFICATION, (_event, disabled: boolean) => {
-    disableNativeNotificationOnWebhook = disabled;
+    deliverySettings = { ...deliverySettings, disableNativeNotificationOnWebhook: disabled };
   });
 
-  ipcMain.handle(IPC_CHANNELS.SET_DIGEST_SETTINGS, (_event, payload: DigestSettingsPayload) => {
-    const settings: DigestSettings = {
-      todayEnabled: payload.todayEnabled,
-      todayTime: payload.todayTime,
-      weeklyEnabled: payload.weeklyEnabled,
-      weeklyTime: payload.weeklyTime,
-      weeklyDay: payload.weeklyDay,
-    };
+  ipcMain.handle(IPC_CHANNELS.SET_DIGEST_SETTINGS, (_event, settings: DigestSettings) => {
     scheduler.updateDigestSettings(settings);
   });
 
@@ -265,40 +262,53 @@ function registerIpcHandlers(): void {
   });
 }
 
-function startScheduler(): void {
-  scheduler.start(
-    (id, title, silent) => {
-      // Renderer に発火を通知して nextFireTime を次回に進める（サイレントでも必要）
-      mainWindow?.webContents.send(IPC_CHANNELS.REMINDER_FIRED, id);
-
-      // サイレント発火: スリープ中に見逃した繰り返し予定 → 通知は出さない
-      if (silent) return;
-
-      const skipNative = disableNativeNotificationOnWebhook && !!webhookUrl;
-      if (!skipNative) {
-        notificationManager.show({ id, title }, (firedId) => {
-          mainWindow?.show();
-          mainWindow?.focus();
-          mainWindow?.webContents.send(IPC_CHANNELS.FOCUS_REMINDER, firedId);
-        });
-      }
-      notificationManager.sendWebhook(webhookUrl, title);
-    },
-    (type, items) => {
-      const skipNative = disableNativeNotificationOnWebhook && !!webhookUrl;
-      if (!skipNative) {
-        notificationManager.showDigest(type, items);
-      }
-      notificationManager.sendWebhookDigest(webhookUrl, type, items);
-    }
-  );
+function logNotificationError(error: unknown): void {
+  console.error('[Notification] Could not deliver notification:', error);
 }
 
-app.whenReady().then(() => {
+function focusReminder(id: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  mainWindow.webContents.send(IPC_CHANNELS.FOCUS_REMINDER, id);
+}
+
+function startScheduler(history: DigestHistory): void {
+  scheduler.start({
+    onNotify(reminder) {
+      void notificationManager.notify(reminder, deliverySettings, focusReminder).catch(logNotificationError);
+    },
+    onFired(occurrences) {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const contents = mainWindow.webContents;
+      if (contents.isDestroyed() || contents.isCrashed()) return;
+      try {
+        contents.send(IPC_CHANNELS.REMINDER_FIRED, occurrences);
+      } catch (error) {
+        console.info('[Scheduler] Renderer could not receive occurrences yet:', error);
+      }
+    },
+    async onDigest(type, items, localDate) {
+      const settings = deliverySettings;
+      try {
+        await history.save(type, localDate);
+      } catch (error) {
+        console.error('[DigestHistory] Could not save delivery date:', error);
+      }
+      await notificationManager.notifyDigest(type, items, settings).catch(logNotificationError);
+    },
+  });
+}
+
+app.whenReady().then(async () => {
+  const history = new DigestHistory(app.getPath('userData'));
+  scheduler = new Scheduler(await history.load());
+  if (isQuitting) return;
   registerIpcHandlers();
   createWindow();
   initTray();
-  startScheduler();
+  startScheduler(history);
 
   // スリープ復帰時にスケジューラを即座にチェック
   // setInterval はスリープ中停止するため、復帰直後に未発火の予定を拾う
@@ -324,7 +334,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   isQuitting = true;
-  scheduler.stop();
+  scheduler?.stop();
   trayManager?.destroy();
 });
 

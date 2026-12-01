@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { v4 as uuidv4 } from 'uuid';
-import type { Reminder, RecurrenceType, RecurrenceConfig } from '../types/reminder';
+import { remainingWeekRange, todayRange } from '../../shared/calendar';
+import { matchesOccurrence, type NotificationSettings, type ReminderOccurrence } from '../../shared/scheduling';
+import type { Reminder, RecurrenceType } from '../types/reminder';
 import { calculateNextFireTime } from '../lib/recurrence';
-import { dexieStorage } from '../lib/dexie-storage';
+import { createDexieStorage } from '../lib/dexie-storage';
 import { syncRemindersToMain } from '../lib/ipc';
 
 export type ReminderFilter =
@@ -14,26 +16,6 @@ export type ReminderFilter =
   | 'thisWeek'
   | RecurrenceType
   | `category:${string}`;
-
-// 今日の範囲 [startOfToday, endOfToday] を返す
-function getTodayRange(): [Date, Date] {
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000 - 1);
-  return [start, end];
-}
-
-// 今週の範囲 [startOfToday, 今週日曜の終わり] を返す (月曜始まり)
-function getWeekRange(): [Date, Date] {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  // getDay(): 0=日, 1=月, ..., 6=土 → 月曜からの日数を求める
-  const dayOfWeek = today.getDay();
-  const daysFromMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
-  const monday = new Date(today.getTime() - daysFromMonday * 24 * 60 * 60 * 1000);
-  const sunday = new Date(monday.getTime() + 7 * 24 * 60 * 60 * 1000 - 1); // 日曜の終わり
-  return [today, sunday]; // 今日〜今週日曜
-}
 
 function isDone(r: Reminder): boolean {
   return r.recurrenceType === 'once' && r.nextFireTime === null && !!r.firedAt;
@@ -71,7 +53,7 @@ function matchesFilter(r: Reminder, filter: ReminderFilter): boolean {
       const displayTime = getReminderDisplayTime(r);
       if (!displayTime) return false;
       if (!r.enabled && !isDone(r)) return false;
-      const [start, end] = getTodayRange();
+      const [start, end] = todayRange(new Date());
       const ft = new Date(displayTime);
       return ft >= start && ft <= end;
     }
@@ -79,7 +61,7 @@ function matchesFilter(r: Reminder, filter: ReminderFilter): boolean {
       const displayTime = getReminderDisplayTime(r);
       if (!displayTime) return false;
       if (!r.enabled && !isDone(r)) return false;
-      const [start, end] = getWeekRange();
+      const [start, end] = remainingWeekRange(new Date());
       const ft = new Date(displayTime);
       return ft >= start && ft <= end;
     }
@@ -93,129 +75,169 @@ function matchesFilter(r: Reminder, filter: ReminderFilter): boolean {
   }
 }
 
+const EVERY_DAY_MASK = 0b1111111;
+
+function weekdayMask(days: number[] = []): number {
+  return days.length === 0 ? EVERY_DAY_MASK : days.reduce((mask, day) => mask | (1 << day), 0);
+}
+
+function changedSchedule(before: Reminder, after: Reminder): boolean {
+  if (before.recurrenceType !== after.recurrenceType) return true;
+  if (after.recurrenceType === 'once') return before.dateTime !== after.dateTime;
+
+  const previous = before.recurrenceConfig;
+  const next = after.recurrenceConfig;
+  if (previous.time !== next.time) return true;
+  switch (after.recurrenceType) {
+    case 'daily': return weekdayMask(previous.daysOfWeek) !== weekdayMask(next.daysOfWeek);
+    case 'weekly': return (previous.dayOfWeek ?? 0) !== (next.dayOfWeek ?? 0);
+    case 'monthly': return (previous.dayOfMonth ?? 1) !== (next.dayOfMonth ?? 1);
+  }
+}
+
+function advanceReminder(reminder: Reminder, occurrence: ReminderOccurrence | undefined): Reminder {
+  if (!occurrence || !matchesOccurrence(reminder, occurrence)) return reminder;
+  const now = new Date(Math.max(Date.now(), Date.parse(occurrence.firedAt)));
+  const updated = { ...reminder, firedAt: occurrence.firedAt, updatedAt: now.toISOString() };
+  return { ...updated, nextFireTime: calculateNextFireTime(updated, now) };
+}
+
+type ReminderEdit = Partial<Pick<Reminder, 'title' | 'categoryId' | 'dateTime' | 'recurrenceType' | 'recurrenceConfig'>>;
+
 interface ReminderState {
   reminders: Reminder[];
   filter: ReminderFilter;
   focusedReminderId: string | null;
 
   addReminder(data: Omit<Reminder, 'id' | 'createdAt' | 'updatedAt' | 'nextFireTime'>): void;
-  updateReminder(id: string, data: Partial<Omit<Reminder, 'id' | 'createdAt'>>): void;
+  updateReminder(id: string, data: ReminderEdit): void;
   deleteReminder(id: string): void;
   toggleEnabled(id: string): void;
-  markFired(id: string): void;
+  markFired(occurrences: ReminderOccurrence[]): Promise<void>;
   setFilter(filter: ReminderFilter): void;
   setFocusedReminder(id: string | null): void;
-  syncToMain(): void;
+  syncToMain(settings?: NotificationSettings): Promise<void>;
   getFilteredReminders(): Reminder[];
   getCountByFilter(filter: ReminderFilter): number;
 }
 
+function logSaveError(error: unknown): void {
+  console.error('[ReminderStore] Could not save reminders:', error);
+}
+
+export const useReminderLoadStatus = create(() => ({ loadFailed: false }));
+
 export const useReminderStore = create<ReminderState>()(
   persist(
-    (set, get) => ({
-      reminders: [],
-      filter: 'pending',
-      focusedReminderId: null,
+    (set, get) => {
+      async function saveAndSync(reminders: Reminder[]): Promise<void> {
+        try {
+          await set({ reminders });
+          if (get().reminders === reminders) await get().syncToMain();
+        } catch (error) {
+          logSaveError(error);
+        }
+      }
 
-      addReminder(data) {
-        const now = new Date().toISOString();
-        const newReminder: Reminder = {
-          ...data,
-          id: uuidv4(),
-          createdAt: now,
-          updatedAt: now,
-          nextFireTime: null,
-        };
-        newReminder.nextFireTime = calculateNextFireTime(newReminder);
-        set((state) => ({ reminders: [...state.reminders, newReminder] }));
-        get().syncToMain();
-      },
+      return {
+        reminders: [],
+        filter: 'pending',
+        focusedReminderId: null,
 
-      updateReminder(id, data) {
-        set((state) => ({
-          reminders: state.reminders.map((r) => {
+        addReminder(data) {
+          const now = new Date().toISOString();
+          const newReminder: Reminder = {
+            ...data,
+            id: uuidv4(),
+            createdAt: now,
+            updatedAt: now,
+            nextFireTime: null,
+          };
+          newReminder.nextFireTime = calculateNextFireTime(newReminder);
+          void saveAndSync([...get().reminders, newReminder]);
+        },
+
+        updateReminder(id, data) {
+          void saveAndSync(get().reminders.map((r) => {
             if (r.id !== id) return r;
             const updated: Reminder = { ...r, ...data, updatedAt: new Date().toISOString() };
-            updated.nextFireTime = calculateNextFireTime(updated);
+            if (changedSchedule(r, updated)) {
+              updated.firedAt = undefined;
+              updated.nextFireTime = calculateNextFireTime(updated);
+            }
             return updated;
-          }),
-        }));
-        get().syncToMain();
-      },
+          }));
+        },
 
-      deleteReminder(id) {
-        set((state) => ({ reminders: state.reminders.filter((r) => r.id !== id) }));
-        get().syncToMain();
-      },
+        deleteReminder(id) {
+          void saveAndSync(get().reminders.filter((r) => r.id !== id));
+        },
 
-      toggleEnabled(id) {
-        set((state) => ({
-          reminders: state.reminders.map((r) => {
+        toggleEnabled(id) {
+          void saveAndSync(get().reminders.map((r) => {
             if (r.id !== id) return r;
             const toggled: Reminder = { ...r, enabled: !r.enabled, updatedAt: new Date().toISOString() };
-            // 完了済みonceリマインダーを再有効化する場合は firedAt をクリアして復活させる
-            if (toggled.enabled && toggled.recurrenceType === 'once' && toggled.firedAt) {
-              toggled.firedAt = undefined;
-            }
-            toggled.nextFireTime = toggled.enabled ? calculateNextFireTime(toggled) : null;
+            if (toggled.enabled && toggled.recurrenceType === 'once') toggled.firedAt = undefined;
+            toggled.nextFireTime = calculateNextFireTime(toggled);
             return toggled;
-          }),
-        }));
-        get().syncToMain();
-      },
+          }));
+        },
 
-      markFired(id) {
-        const now = new Date().toISOString();
-        set((state) => ({
-          reminders: state.reminders.map((r) => {
-            if (r.id !== id) return r;
-            if (r.recurrenceType === 'once') {
-              return { ...r, firedAt: now, nextFireTime: null, updatedAt: now };
-            }
-            const updated: Reminder = { ...r, firedAt: now, updatedAt: now };
-            updated.nextFireTime = calculateNextFireTime(updated);
-            return updated;
-          }),
-        }));
-        get().syncToMain();
-      },
+        async markFired(occurrences) {
+          if (!useReminderStore.persist.hasHydrated() || occurrences.length === 0) return;
+          const byId = new Map(occurrences.map((occurrence) => [occurrence.id, occurrence]));
+          // Save again on replay even if the in-memory transition already happened.
+          await saveAndSync(get().reminders.map((reminder) => advanceReminder(reminder, byId.get(reminder.id))));
+        },
 
-      setFilter(filter) {
-        set({ filter });
-      },
+        setFilter(filter) {
+          void Promise.resolve(set({ filter })).catch(logSaveError);
+        },
 
-      setFocusedReminder(id) {
-        set({ focusedReminderId: id });
-      },
+        setFocusedReminder(id) {
+          void Promise.resolve(set({ focusedReminderId: id })).catch(logSaveError);
+        },
 
-      syncToMain() {
-        const { reminders } = get();
-        syncRemindersToMain(reminders).catch((err: unknown) => {
-          console.error('[ReminderStore] syncToMain failed:', err);
-        });
-      },
+        async syncToMain(settings) {
+          if (!useReminderStore.persist.hasHydrated()) return;
+          try {
+            await syncRemindersToMain(get().reminders, settings);
+          } catch (err) {
+            console.error('[ReminderStore] syncToMain failed:', err);
+          }
+        },
 
-      getFilteredReminders() {
-        const { reminders, filter } = get();
-        return reminders
-          .filter((r) => matchesFilter(r, filter))
-          .sort((a, b) => {
-            if (filter !== 'today' && filter !== 'thisWeek') {
-              return compareNullableTime(a.nextFireTime, b.nextFireTime);
-            }
+        getFilteredReminders() {
+          const { reminders, filter } = get();
+          return reminders
+            .filter((r) => matchesFilter(r, filter))
+            .sort((a, b) => {
+              if (filter !== 'today' && filter !== 'thisWeek') {
+                return compareNullableTime(a.nextFireTime, b.nextFireTime);
+              }
 
-            return compareTodayAndThisWeekReminders(a, b);
-          });
-      },
+              return compareTodayAndThisWeekReminders(a, b);
+            });
+        },
 
-      getCountByFilter(filter) {
-        const { reminders } = get();
-        return reminders.filter((r) => matchesFilter(r, filter)).length;
-      },
-    }),
+        getCountByFilter(filter) {
+          const { reminders } = get();
+          return reminders.filter((r) => matchesFilter(r, filter)).length;
+        },
+      };
+    },
     {
       name: 'reminder-storage',
-      storage: dexieStorage,
+      storage: createDexieStorage<Pick<ReminderState, 'reminders' | 'filter'>>(true),
+      partialize: ({ reminders, filter }) => ({ reminders, filter }),
+      onRehydrateStorage: () => {
+        useReminderLoadStatus.setState({ loadFailed: false });
+        return (_state, error) => {
+          if (!error) return;
+          console.error('[ReminderStore] Could not restore reminders:', error);
+          useReminderLoadStatus.setState({ loadFailed: true });
+        };
+      },
     },
   ),
 );

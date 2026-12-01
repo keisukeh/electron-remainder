@@ -1,14 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS } from '../shared/constants';
 import type { Reminder } from '../renderer/types/reminder';
-import type { DigestSettingsPayload } from '../renderer/lib/ipc';
+import type { DigestSettings, NotificationSettings, ReminderOccurrence } from '../shared/scheduling';
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  syncReminders: (reminders: Reminder[]) =>
-    ipcRenderer.invoke(IPC_CHANNELS.SYNC_REMINDERS, reminders),
+  syncReminders: (reminders: Reminder[], settings?: NotificationSettings) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SYNC_REMINDERS, reminders, settings),
 
-  onReminderFired: (callback: (id: string) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, id: string) => callback(id);
+  onReminderFired: (callback: (occurrences: ReminderOccurrence[]) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, occurrences: ReminderOccurrence[]) => callback(occurrences);
     ipcRenderer.on(IPC_CHANNELS.REMINDER_FIRED, listener);
     return () => ipcRenderer.removeListener(IPC_CHANNELS.REMINDER_FIRED, listener);
   },
@@ -45,7 +45,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setDisableNativeNotification: (disabled: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.SET_DISABLE_NATIVE_NOTIFICATION, disabled),
 
-  setDigestSettings: (payload: DigestSettingsPayload) =>
+  setDigestSettings: (payload: DigestSettings) =>
     ipcRenderer.invoke(IPC_CHANNELS.SET_DIGEST_SETTINGS, payload),
 
   windowMinimize: () => ipcRenderer.send(IPC_CHANNELS.WINDOW_MINIMIZE),

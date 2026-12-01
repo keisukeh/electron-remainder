@@ -1,7 +1,7 @@
 // IPCチャネル名の定数
 export const IPC_CHANNELS = {
   SYNC_REMINDERS: 'sync-reminders',   // Renderer → Main: リマインダー一覧をスケジューラへ同期
-  REMINDER_FIRED: 'reminder-fired',   // Main → Renderer: 通知発火をUIに伝達
+  REMINDER_FIRED: 'reminder-fired',   // Main → Renderer: 保存待ちの発火をUIに伝達
   GET_AUTO_LAUNCH: 'get-auto-launch', // Renderer → Main: スタートアップ状態取得
   SET_AUTO_LAUNCH: 'set-auto-launch', // Renderer → Main: スタートアップ登録/解除
   GET_NATIVE_THEME: 'get-native-theme', // Renderer → Main: システムテーマ取得
@@ -21,3 +21,7 @@ export const DEFAULT_SETTINGS = {
   launchAtStartup: false,
   theme: 'system' as const,
 };
+
+export const SQUIRREL_PACKAGE_ID = 'electron_reminder';
+export const EXECUTABLE_NAME = 'electron-reminder';
+export const WINDOWS_APP_USER_MODEL_ID = `com.squirrel.${SQUIRREL_PACKAGE_ID}.${EXECUTABLE_NAME}`;

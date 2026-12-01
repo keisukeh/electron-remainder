@@ -1,8 +1,9 @@
-import { useEffect, useState, useCallback } from "react";
-import { useReminderStore } from "./stores/reminder-store";
-import { useSettingsStore } from "./stores/settings-store";
+import { useEffect, useState, useCallback, useSyncExternalStore } from "react";
+import { useReminderLoadStatus, useReminderStore } from "./stores/reminder-store";
+import { toNotificationSettings, useSettingsStore } from "./stores/settings-store";
 import { useTheme } from "./hooks/use-theme";
-import { getElectronAPI, setWebhookUrl, setDisableNativeNotification, setDigestSettings } from "./lib/ipc";
+import { getElectronAPI } from "./lib/ipc";
+import { startReminderSync } from "./lib/reminder-sync";
 import Sidebar from "./components/Sidebar";
 import ReminderList from "./components/ReminderList";
 import ReminderForm from "./components/ReminderForm";
@@ -18,10 +19,13 @@ export default function App() {
   const filter = useReminderStore((s) => s.filter);
   const setFilter = useReminderStore((s) => s.setFilter);
   const focusedReminderId = useReminderStore((s) => s.focusedReminderId);
-  const markFired = useReminderStore((s) => s.markFired);
   const setFocusedReminder = useReminderStore((s) => s.setFocusedReminder);
-  const syncToMain = useReminderStore((s) => s.syncToMain);
   const getFilteredReminders = useReminderStore((s) => s.getFilteredReminders);
+  const remindersHydrated = useSyncExternalStore(
+    useReminderStore.persist.onFinishHydration,
+    useReminderStore.persist.hasHydrated,
+  );
+  const reminderLoadFailed = useReminderLoadStatus((s) => s.loadFailed);
   const initialize = useSettingsStore((s) => s.initialize);
   const hydrated = useSettingsStore((s) => s.hydrated);
   const settings = useSettingsStore((s) => s.settings);
@@ -36,42 +40,29 @@ export default function App() {
   const [categoryFormOpen, setCategoryFormOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | undefined>();
 
-  // 起動時初期化
-  useEffect(() => {
-    initialize();
-    syncToMain();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Dexie 復元完了後に永続化済み設定をメインプロセスへ同期
   useEffect(() => {
     if (!hydrated) return;
-    setWebhookUrl(settings.webhookUrl).catch(console.error);
-    setDisableNativeNotification(settings.disableNativeNotificationOnWebhook).catch(console.error);
-    setDigestSettings({
-      todayEnabled: settings.todayDigestEnabled,
-      todayTime: settings.todayDigestTime,
-      weeklyEnabled: settings.weeklyDigestEnabled,
-      weeklyTime: settings.weeklyDigestTime,
-      weeklyDay: settings.weeklyDigestDay,
-    }).catch(console.error);
-  }, [hydrated]); // eslint-disable-line react-hooks/exhaustive-deps
+    void initialize();
+    return startReminderSync(toNotificationSettings(useSettingsStore.getState().settings));
+  }, [hydrated, initialize]);
 
-  // IPCリスナー: リマインダー発火・フォーカス・ディープリンク
   useEffect(() => {
     const api = getElectronAPI();
-    const unFired = api?.onReminderFired((id) => markFired(id));
-    const unFocus = api?.onFocusReminder((id) => setFocusedReminder(id));
+    const unFocus = api?.onFocusReminder((id) => {
+      if (!useReminderStore.persist.hasHydrated()) return;
+      if (!getFilteredReminders().some((reminder) => reminder.id === id)) setFilter('all');
+      setFocusedReminder(id);
+    });
     const unDeepLink = api?.onDeepLinkCreateReminder((title) => {
       setEditingReminder(undefined);
       setInitialTitle(title || undefined);
       setFormOpen(true);
     });
     return () => {
-      unFired?.();
       unFocus?.();
       unDeepLink?.();
     };
-  }, [markFired, setFocusedReminder]);
+  }, [getFilteredReminders, setFilter, setFocusedReminder]);
 
   const handleAddClick = useCallback(() => {
     setEditingReminder(undefined);
@@ -111,7 +102,17 @@ export default function App() {
 
   const filteredReminders = getFilteredReminders();
 
-  if (!hydrated) return null;
+  if (reminderLoadFailed) {
+    return (
+      <main className="grid h-screen place-content-center gap-3 text-center">
+        <p role="alert">保存済みの予定を読み込めませんでした。</p>
+        <button className="text-primary underline" onClick={() => void useReminderStore.persist.rehydrate()}>
+          再読み込み
+        </button>
+      </main>
+    );
+  }
+  if (!hydrated || !remindersHydrated) return null;
 
   return (
     <div className="relative flex flex-col h-screen bg-background transition-colors duration-200 overflow-hidden">

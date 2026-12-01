@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { AppSettings } from '../types/reminder';
+import type { NotificationSettings } from '../../shared/scheduling';
 import { dexieStorage } from '../lib/dexie-storage';
 import {
   getAutoLaunch,
@@ -23,6 +24,20 @@ interface SettingsState {
   setTodayDigest(enabled: boolean, time: string): void;
   setWeeklyDigest(enabled: boolean, time: string, day: number): void;
   initialize(): Promise<void>;
+}
+
+export function toNotificationSettings(settings: AppSettings): NotificationSettings {
+  return {
+    webhookUrl: settings.webhookUrl,
+    disableNativeNotificationOnWebhook: settings.disableNativeNotificationOnWebhook,
+    digest: {
+      todayEnabled: settings.todayDigestEnabled,
+      todayTime: settings.todayDigestTime,
+      weeklyEnabled: settings.weeklyDigestEnabled,
+      weeklyTime: settings.weeklyDigestTime,
+      weeklyDay: settings.weeklyDigestDay,
+    },
+  };
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -78,14 +93,7 @@ export const useSettingsStore = create<SettingsState>()(
         set((state) => ({
           settings: { ...state.settings, todayDigestEnabled: enabled, todayDigestTime: time },
         }));
-        const { settings } = get();
-        ipcSetDigestSettings({
-          todayEnabled: enabled,
-          todayTime: time,
-          weeklyEnabled: settings.weeklyDigestEnabled,
-          weeklyTime: settings.weeklyDigestTime,
-          weeklyDay: settings.weeklyDigestDay,
-        }).catch((err: unknown) => {
+        ipcSetDigestSettings(toNotificationSettings(get().settings).digest).catch((err: unknown) => {
           console.error('[SettingsStore] setDigestSettings failed:', err);
         });
       },
@@ -99,14 +107,7 @@ export const useSettingsStore = create<SettingsState>()(
             weeklyDigestDay: day,
           },
         }));
-        const { settings } = get();
-        ipcSetDigestSettings({
-          todayEnabled: settings.todayDigestEnabled,
-          todayTime: settings.todayDigestTime,
-          weeklyEnabled: enabled,
-          weeklyTime: time,
-          weeklyDay: day,
-        }).catch((err: unknown) => {
+        ipcSetDigestSettings(toNotificationSettings(get().settings).digest).catch((err: unknown) => {
           console.error('[SettingsStore] setDigestSettings failed:', err);
         });
       },
@@ -127,6 +128,10 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: 'settings-storage',
       storage: dexieStorage,
+      merge: (persisted, state) => ({
+        ...state,
+        settings: { ...state.settings, ...(persisted as Partial<SettingsState> | undefined)?.settings },
+      }),
       onRehydrateStorage: () => (_state, error) => {
         if (error) {
           console.error('[SettingsStore] rehydration failed:', error);

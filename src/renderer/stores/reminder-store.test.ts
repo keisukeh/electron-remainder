@@ -1,19 +1,33 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NotificationSettings, ReminderOccurrence } from '../../shared/scheduling';
+import { deferred } from '../../test-utils/deferred';
+import type { Reminder } from '../types/reminder';
+
+const { getItem, setItem, syncRemindersToMain, onReminderFired } = vi.hoisted(() => ({
+  getItem: vi.fn(async (_key: string): Promise<unknown> => null),
+  setItem: vi.fn(async () => undefined),
+  syncRemindersToMain: vi.fn(async (_reminders: Reminder[], _settings?: NotificationSettings): Promise<void> => {}),
+  onReminderFired: vi.fn((_listener: (occurrences: ReminderOccurrence[]) => void): (() => void) => vi.fn()),
+}));
 
 vi.mock('../lib/dexie-storage', () => ({
-  dexieStorage: {
-    getItem: vi.fn(async () => null),
-    setItem: vi.fn(async () => undefined),
-    removeItem: vi.fn(async () => undefined),
-  },
+  createDexieStorage: () => ({ getItem, setItem, removeItem: vi.fn() }),
+  dexieStorage: { getItem, setItem, removeItem: vi.fn() },
 }));
 
 vi.mock('../lib/ipc', () => ({
-  syncRemindersToMain: vi.fn(async () => undefined),
+  syncRemindersToMain,
+  getElectronAPI: () => ({ onReminderFired }),
 }));
 
 import { useReminderStore } from './reminder-store';
-import type { Reminder } from '../types/reminder';
+import { startReminderSync } from '../lib/reminder-sync';
+import { Scheduler } from '../../main/scheduler';
+
+const notifications: NotificationSettings = {
+  webhookUrl: '', disableNativeNotificationOnWebhook: false,
+  digest: { todayEnabled: false, todayTime: '08:00', weeklyEnabled: false, weeklyTime: '08:00', weeklyDay: 1 },
+};
 
 function toIso(year: number, monthIndex: number, day: number, hour: number, minute: number): string {
   return new Date(year, monthIndex, day, hour, minute, 0, 0).toISOString();
@@ -168,5 +182,154 @@ describe('useReminderStore schedule filters', () => {
       'sent-once-this-week',
     ]);
     expect(useReminderStore.getState().getCountByFilter('thisWeek')).toBe(4);
+  });
+});
+
+describe('reminder synchronization and firing', () => {
+  const due = toIso(2026, 2, 30, 9, 0);
+  const firedAt = toIso(2026, 2, 30, 9, 1);
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(firedAt));
+    await useReminderStore.persist.rehydrate();
+    useReminderStore.setState({ reminders: [], filter: 'pending' });
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  it('subscribes before sending restored reminders and never sends the placeholder list', async () => {
+    const saved = createReminder({ dateTime: due, nextFireTime: due });
+    const read = deferred<unknown>();
+    getItem.mockReturnValueOnce(read.promise);
+    const hydrating = useReminderStore.persist.rehydrate();
+    const stop = startReminderSync(notifications);
+
+    expect(onReminderFired).toHaveBeenCalledTimes(1);
+    expect(syncRemindersToMain).not.toHaveBeenCalled();
+    read.resolve({ state: { reminders: [saved] } });
+    await hydrating;
+
+    expect(syncRemindersToMain).toHaveBeenCalledExactlyOnceWith([saved], notifications);
+    stop();
+  });
+
+  it('completes an overdue restored reminder after the first IPC event is lost, without notifying again', async () => {
+    const saved = createReminder({ dateTime: due, nextFireTime: due });
+    const scheduler = new Scheduler();
+    const notify = vi.fn();
+    const savedCompletion = deferred<void>();
+    let deliver = false;
+    let listener: ((occurrences: ReminderOccurrence[]) => void) | undefined;
+    onReminderFired.mockImplementationOnce((callback) => {
+      listener = callback;
+      return () => { listener = undefined; };
+    });
+    syncRemindersToMain
+      .mockImplementationOnce(async (reminders) => scheduler.updateReminders(reminders))
+      .mockImplementationOnce(async (reminders) => {
+        scheduler.updateReminders(reminders);
+        savedCompletion.resolve();
+      });
+    scheduler.start({
+      onNotify: notify,
+      onDigest: vi.fn(),
+      onFired: (occurrences) => { if (deliver) listener?.(occurrences); },
+    });
+    getItem.mockResolvedValueOnce({ state: { reminders: [saved] } });
+    const hydrating = useReminderStore.persist.rehydrate();
+    const stopSync = startReminderSync(notifications);
+    try {
+      await hydrating;
+      expect(useReminderStore.getState().getCountByFilter('done')).toBe(0);
+      deliver = true;
+      scheduler.checkNow();
+      await savedCompletion.promise;
+      scheduler.checkNow();
+
+      expect(notify).toHaveBeenCalledExactlyOnceWith(saved);
+      expect(useReminderStore.getState().getCountByFilter('done')).toBe(1);
+    } finally {
+      stopSync();
+      scheduler.stop();
+    }
+  });
+
+  it('acknowledges completion by synchronizing only after it is saved', async () => {
+    const scheduled = createReminder({ dateTime: due, nextFireTime: due });
+    useReminderStore.setState({ reminders: [scheduled] });
+    const pendingSave = deferred<undefined>();
+    setItem.mockReturnValueOnce(pendingSave.promise);
+
+    const fired = useReminderStore.getState().markFired([{
+      id: scheduled.id, scheduledTime: due, recurrenceType: 'once', firedAt,
+    }]);
+    expect(syncRemindersToMain).not.toHaveBeenCalled();
+    pendingSave.resolve(undefined);
+    await fired;
+
+    expect(syncRemindersToMain).toHaveBeenCalledOnce();
+    expect(useReminderStore.getState().getCountByFilter('done')).toBe(1);
+  });
+
+  it('leaves a newer schedule unchanged when an older fire event arrives', async () => {
+    const future = toIso(2026, 2, 31, 9, 0);
+    const rescheduled = createReminder({ dateTime: future, nextFireTime: future });
+    useReminderStore.setState({ reminders: [rescheduled] });
+
+    await useReminderStore.getState().markFired([{
+      id: rescheduled.id, scheduledTime: due, recurrenceType: 'once', firedAt,
+    }]);
+
+    expect(useReminderStore.getState().reminders).toEqual([rescheduled]);
+  });
+
+  it('does not acknowledge failed writes, then saves on replay without changing the firing date', async () => {
+    const scheduled = createReminder({ dateTime: due, nextFireTime: due });
+    const occurrence = { id: scheduled.id, scheduledTime: due, recurrenceType: 'once', firedAt } as const;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    useReminderStore.setState({ reminders: [scheduled] });
+    setItem.mockRejectedValueOnce(new Error('write failed'));
+
+    await useReminderStore.getState().markFired([occurrence]);
+    expect(syncRemindersToMain).not.toHaveBeenCalled();
+
+    vi.setSystemTime(new Date(toIso(2026, 2, 30, 9, 2)));
+    await useReminderStore.getState().markFired([occurrence]);
+    expect(syncRemindersToMain).toHaveBeenCalledOnce();
+    expect(useReminderStore.getState().reminders[0].firedAt).toBe(firedAt);
+  });
+
+  it('advances overdue recurring schedules past the current time rather than replaying intervening occurrences', async () => {
+    const scheduled = createReminder({ recurrenceType: 'daily', nextFireTime: due });
+    useReminderStore.setState({ reminders: [scheduled] });
+    vi.setSystemTime(new Date(toIso(2026, 3, 3, 10, 0)));
+
+    await useReminderStore.getState().markFired([{
+      id: scheduled.id, scheduledTime: due, recurrenceType: 'daily', firedAt,
+    }]);
+
+    expect(useReminderStore.getState().reminders[0].nextFireTime).toBe(toIso(2026, 3, 4, 9, 0));
+  });
+
+  it('reopens a completed once only when its date changes', () => {
+    const future = toIso(2026, 2, 31, 9, 0);
+    const completed = createReminder({ dateTime: due, firedAt });
+    useReminderStore.setState({ reminders: [completed] });
+    const { updateReminder } = useReminderStore.getState();
+
+    updateReminder(completed.id, { title: 'Renamed' });
+    expect(useReminderStore.getState().getCountByFilter('done')).toBe(1);
+    updateReminder(completed.id, { dateTime: future });
+    expect(useReminderStore.getState().reminders[0]).toMatchObject({ firedAt: undefined, nextFireTime: future });
+  });
+
+  it('keeps the due occurrence when only a recurring title or category changes', () => {
+    const scheduled = createReminder({ recurrenceType: 'daily', nextFireTime: due });
+    useReminderStore.setState({ reminders: [scheduled] });
+
+    useReminderStore.getState().updateReminder(scheduled.id, { title: 'Renamed', categoryId: 'work' });
+
+    expect(useReminderStore.getState().reminders[0].nextFireTime).toBe(due);
   });
 });

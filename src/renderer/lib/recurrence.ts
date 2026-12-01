@@ -31,10 +31,9 @@ export function applyTime(date: Date, time: string): Date {
  * 次回発火時刻を計算して ISO 8601 文字列で返す
  * 発火不要（onceで発火済み、disabledなど）の場合は null を返す
  */
-export function calculateNextFireTime(reminder: Reminder): string | null {
+export function calculateNextFireTime(reminder: Reminder, now = new Date()): string | null {
   if (!reminder.enabled) return null;
 
-  const now = new Date();
   const { recurrenceType, recurrenceConfig } = reminder;
 
   switch (recurrenceType) {
