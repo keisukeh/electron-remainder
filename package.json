@@ -6,7 +6,7 @@
   "main": ".vite/build/main.js",
   "repository": {
     "type": "git",
-    "url": "https://github.com/shiftplus-corp-homan-keisuke/electron-reminder"
+    "url": "https://github.com/keisukeh/electron-remainder"
   },
   "scripts": {
     "start": "electron-forge start",
